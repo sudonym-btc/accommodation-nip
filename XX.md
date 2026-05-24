@@ -17,11 +17,11 @@ Accommodation listings use the NIP-99 event kinds:
 | `30402` | Active accommodation listing        |
 | `30403` | Draft or inactive accommodation listing |
 
-Generic marketplace behavior, including `instantBook`, `negotiable`,
-`quantity`, security deposits, minimum payment amounts, and maximum dispute
-periods, and cancellation policies, is defined by the NIP-99 Marketplace Listing
-Extension. This NIP only defines accommodation-specific profile tags and
-location indexing.
+Generic marketplace behavior, including `autoAccept`, `negotiable`,
+`quantity`, minimum rentable duration, security deposits, minimum payment
+amounts, maximum dispute periods, and cancellation policies, is defined by the
+NIP-99 Marketplace Listing Extension. This NIP only defines
+accommodation-specific profile tags and location indexing.
 
 ## Terms
 
@@ -56,7 +56,6 @@ Accommodation listings MAY include the following accommodation-specific tags:
 
 | Tag                  | Format                                            | Description |
 | -------------------- | ------------------------------------------------- | ----------- |
-| `minStay`            | `["minStay", "<integer>"]`                        | Minimum stay in days. Default `1`. |
 | `checkIn`            | `["checkIn", "<hour>:<minute>"]`                  | Check-in time in 24h format. Default `"15:00"`. |
 | `checkOut`           | `["checkOut", "<hour>:<minute>"]`                 | Check-out time in 24h format. Default `"11:00"`. |
 | `spec`               | `["spec", "<spec-name>"]` or `["spec", "<spec-name>", "<value>"]` | Accommodation feature or detail. |
@@ -168,7 +167,7 @@ profile.
 | `S` | Boolean spec set  | Sorted boolean-spec combinations for feature-AND search. |
 
 Generic promoted tags from the NIP-99 Marketplace Listing Extension, such as
-`I` for `instantBook` and `N` for `negotiable`, retain their generic meaning.
+`I` for `autoAccept` and `N` for `negotiable`, retain their generic meaning.
 
 ## Listing Anchor
 
@@ -207,12 +206,12 @@ listing address with an `a` tag.
     ["t", "accommodation"],
     ["type", "villa"],
     ["T", "villa"],
-    ["minStay", "2"],
+    ["minDuration", "P2D"],
     ["checkIn", "15:00"],
     ["checkOut", "11:00"],
     ["location", "Bali, Indonesia"],
     ["quantity", "1"],
-    ["instantBook", "true"],
+    ["autoAccept", "true"],
     ["I", "true"],
     ["negotiable", "false"],
     ["N", "false"],
