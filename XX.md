@@ -1,0 +1,703 @@
+NIP-XX
+======
+
+Marketplace Auctions
+--------------------
+
+`draft` `optional`
+
+This NIP defines auction events for marketplace listings. A listing describes
+what is being sold. An auction describes how that listing is being sold for a
+limited period of time.
+
+The auction event is intentionally separate from the listing event. This allows
+the same listing to be sold fixed-price, auctioned, re-auctioned, or auctioned
+through different coordinators without mutating the canonical listing.
+
+## Design Goals
+
+- Keep marketplace listings as normal `kind:30402` classified listing events.
+- Attach auctions to listings with a separate addressable event.
+- Reuse the marketplace payment lifecycle for bid collateral and payment proof.
+- Require exactly one auction arbiter/coordinator per auction.
+- Allow the arbiter to support multiple payment methods, such as Cashu and EVM,
+  without making the auction event method-specific.
+- Avoid split-brain auctions where different arbiters observe different bid
+  sets, clocks, or winner state.
+
+## Event Kinds
+
+The following kind numbers are proposal values.
+
+| Kind | Name | Description |
+| --- | --- | --- |
+| `30421` | Marketplace auction | Addressable auction attached to a listing |
+| `1023` | Auction bid | Bid intent authored by the bidder's temporary trade key |
+| `1024` | Auction complete | Final auction result and winner declaration |
+
+This NIP also reuses the marketplace payment lifecycle:
+
+| Kind | Name | Description |
+| --- | --- | --- |
+| `32123` | Marketplace payment | Payment proof or locked bid collateral |
+| `32124` | Marketplace payment ack | Arbiter accepts the payment-backed bid |
+| `32127` | Marketplace payment nack | Arbiter rejects the payment-backed bid |
+| `32125` | Marketplace payment settlement | Release, payout, or refund action |
+
+## The One-Arbiter Rule
+
+Each auction MUST declare exactly one auction arbiter. Only this arbiter can
+accept bids, reject bids, compute the effective close, refund losing bids,
+promote the winning payment into order escrow, and publish the final auction
+complete event.
+
+This is required because auctions have global state:
+
+- current high bid
+- valid bid set
+- anti-sniping window
+- reserve satisfaction
+- winner
+- loser refunds
+
+If two arbiters independently accept bids, they can observe different payment
+methods, different clocks, and different bid histories. That creates two
+parallel auctions instead of one auction.
+
+Seller arbitration methods and trusted arbiters are used for discovery before an
+auction is created. Once an auction is published, the auction event pins one
+arbiter pubkey for that auction.
+
+## Marketplace Auction Event
+
+A marketplace auction is a parameterized replaceable event of kind `30421`.
+
+The auction event MUST include:
+
+- a `d` tag identifying the auction
+- an `a` tag referencing the listing being auctioned
+- exactly one `p` tag with marker `auction-arbiter`
+- a currency and decimal precision
+- timing rules
+- bid amount rules
+
+The auction event SHOULD NOT be tied to one concrete payment method unless the
+auction is intentionally single-method. Bidders choose a method from the
+intersection of:
+
+- the seller's advertised arbitration/payment methods
+- the auction arbiter's advertised capabilities
+- the auction currency
+- the bidder's wallet capabilities
+
+### Example
+
+```jsonc
+{
+  "kind": 30421,
+  "pubkey": "<seller-pubkey>",
+  "created_at": 1766200000,
+  "tags": [
+    ["d", "auction-123"],
+    ["a", "30402:<seller-pubkey>:listing-456", "", "listing"],
+    ["p", "<arbiter-pubkey>", "", "auction-arbiter"],
+
+    ["currency", "USD"],
+    ["decimals", "2"],
+
+    ["auction_type", "english"],
+    ["start_at", "1766202000"],
+    ["end_at", "1766288400"],
+    ["max_end_at", "1766289000"],
+    ["settlement_grace", "3600"],
+
+    ["starting_bid", "10000"],
+    ["min_increment", "500"],
+    ["reserve", "25000"]
+  ],
+  "content": ""
+}
+```
+
+### Required Tags
+
+#### `d`
+
+Unique auction identifier.
+
+```json
+["d", "<auction-id>"]
+```
+
+#### `a` listing reference
+
+Addressable reference to the listing being auctioned.
+
+```json
+["a", "30402:<seller-pubkey>:<listing-d-tag>", "", "listing"]
+```
+
+The listing remains the canonical product or service description. The auction
+event only describes the sale mechanism.
+
+#### `p` auction arbiter
+
+The auction arbiter pubkey.
+
+```json
+["p", "<arbiter-pubkey>", "", "auction-arbiter"]
+```
+
+Clients MUST ignore bid acknowledgments, bid rejections, and auction complete
+events that are not authored by this pubkey, unless a future extension defines
+delegated arbiter signing.
+
+#### Currency
+
+```json
+["currency", "USD"]
+["decimals", "2"]
+```
+
+All bid amounts are integers in the currency's minor unit. For example, with
+`USD` and `decimals=2`, `12500` means USD 125.00.
+
+For sat-denominated auctions:
+
+```json
+["currency", "SAT"]
+["decimals", "0"]
+```
+
+#### Timing
+
+```json
+["start_at", "<unix-seconds>"]
+["end_at", "<unix-seconds>"]
+["max_end_at", "<unix-seconds>"]
+["settlement_grace", "<seconds>"]
+```
+
+`start_at` is when bids may begin.
+
+`end_at` is the nominal close time.
+
+`max_end_at` is the hard cutoff after which no new bid can be accepted.
+
+`settlement_grace` is the time after `max_end_at` during which the arbiter and
+payment methods have to settle or release funds before bidder refund paths may
+open.
+
+Implementations SHOULD make `max_end_at` explicit even when no anti-sniping
+window is used. In that case:
+
+```text
+max_end_at = end_at
+```
+
+#### Bid Rules
+
+```json
+["auction_type", "english"]
+["starting_bid", "10000"]
+["min_increment", "500"]
+["reserve", "25000"]
+```
+
+`auction_type=english` means an ascending auction where the highest accepted
+bid wins.
+
+`reserve` MAY be `0`, meaning no reserve.
+
+### Optional Anti-Sniping Tags
+
+Auctions MAY define anti-sniping behavior. Only bids accepted by the declared
+auction arbiter can affect anti-sniping state.
+
+One recommended approach is a fixed hard cutoff with a rising minimum bid floor:
+
+```json
+["min_bid_curve", "none:1.0"]
+["min_bid_curve", "linear:5.0"]
+["min_bid_curve", "exponential:5.0"]
+```
+
+The curve applies after `end_at` and before `max_end_at`.
+
+Another approach is an extension rule:
+
+```json
+["extension_rule", "anti_sniping:<window_seconds>:<extension_seconds>"]
+```
+
+When using an extension rule, the effective end time is computed only from
+accepted bids and MUST NOT exceed `max_end_at`.
+
+## Payment Methods
+
+The auction event MAY omit concrete payment method tags. The arbiter's service
+announcement defines which methods it can validate for auctions.
+
+For example, the same arbiter may support:
+
+- Cashu bid collateral
+- EVM escrow deposits
+- future payment profiles
+
+A bidder may choose any method that satisfies all of:
+
+- the auction currency
+- the seller's supported arbitration/payment methods
+- the auction arbiter's supported methods
+- the bidder's own wallet capabilities
+
+The chosen method is expressed in the linked `kind:32123` payment event, not in
+the auction bid event.
+
+## Auction Bid Event
+
+An auction bid is a regular event of kind `1023`.
+
+The bid event represents bidder intent. It is not an order. It is authored by
+the bidder's temporary trade key, derived using the same local seed/account
+index mechanism used for private marketplace orders.
+
+The linked marketplace payment event proves the bid is funded or
+collateralized. The payment event links to the bid; the bid does not need to
+predict the payment event id.
+
+The bid itself is not accepted merely because it exists. A bid counts only when
+the auction arbiter publishes a valid `kind:32124` payment acknowledgment for
+the linked payment and bid.
+
+### Example
+
+```jsonc
+{
+  "kind": 1023,
+  "pubkey": "<temporary-bidder-trade-pubkey>",
+  "created_at": 1766203000,
+  "tags": [
+    ["a", "30421:<seller-pubkey>:auction-123", "", "auction"],
+    ["a", "30402:<seller-pubkey>:listing-456", "", "listing"],
+
+    ["d", "<bid-id>"],
+    ["trade", "<temporary-trade-id>"],
+
+    ["p", "<temporary-bidder-trade-pubkey>", "", "buyer"],
+    ["p", "<seller-pubkey>", "", "seller"],
+    ["p", "<arbiter-pubkey>", "", "escrow"],
+
+    ["amount", "12500", "USD", "2"],
+    ["currency", "USD"],
+    ["decimals", "2"]
+  ],
+  "content": "{\"type\":\"auction_bid\",\"targetOrder\":{\"quantity\":1}}"
+}
+```
+
+### Required Bid Tags
+
+#### Auction Reference
+
+```json
+["a", "30421:<seller-pubkey>:<auction-d-tag>", "", "auction"]
+```
+
+#### Listing Reference
+
+```json
+["a", "30402:<seller-pubkey>:<listing-d-tag>", "", "listing"]
+```
+
+#### Bid Identifier
+
+```json
+["d", "<bid-id>"]
+["trade", "<temporary-trade-id>"]
+```
+
+`d` identifies the bid and SHOULD match the payment lock's settlement
+identifier. `trade` identifies the bidder's temporary marketplace trade.
+
+#### Amount
+
+```json
+["amount", "<integer-minor-unit-amount>", "<currency>", "<decimals>"]
+["currency", "<currency>"]
+["decimals", "<decimals>"]
+```
+
+The currency MUST match the auction currency.
+
+#### Participants
+
+```json
+["p", "<temporary-bidder-trade-pubkey>", "", "buyer"]
+["p", "<seller-pubkey>", "", "seller"]
+["p", "<arbiter-pubkey>", "", "escrow"]
+```
+
+The bid author MUST be the buyer participant. The escrow participant MUST be
+the arbiter declared on the auction event.
+
+### Target Order Parameters
+
+The bid content MAY include `targetOrder`. These are the order parameters the
+arbiter will use if this bid wins and the bid payment is promoted into a normal
+marketplace order.
+
+Example:
+
+```json
+{
+  "type": "auction_bid",
+  "targetOrder": {
+    "quantity": 1,
+    "start": "2026-07-01T00:00:00.000Z",
+    "end": "2026-07-05T00:00:00.000Z"
+  }
+}
+```
+
+Participant proof tags MAY be attached to the bid. If the bid wins, the arbiter
+SHOULD copy these participant proofs onto the promoted order event.
+
+## Marketplace Payment Event for Bids
+
+Auction bids reuse `kind:32123` marketplace payment events.
+
+The payment event SHOULD include:
+
+- `purpose=auction_bid` in content
+- a `purpose` tag for indexing
+- an `a` tag for the auction
+- an `a` tag for the listing
+- an `e` tag with marker `auction-bid` referencing the bid event
+- participant `p` tags matching the bid
+- method-specific payment proof in content
+
+### EVM Payment Example
+
+```jsonc
+{
+  "kind": 32123,
+  "pubkey": "<bidder-pubkey>",
+  "created_at": 1766202990,
+  "tags": [
+    ["a", "30421:<seller-pubkey>:auction-123", "", "auction"],
+    ["a", "30402:<seller-pubkey>:listing-456", "", "listing"],
+    ["d", "<bid-id>"],
+    ["trade", "<temporary-trade-id>"],
+    ["e", "<bid-event-id>", "", "auction-bid"],
+    ["p", "<temporary-bidder-trade-pubkey>", "", "buyer"],
+    ["p", "<seller-pubkey>", "", "seller"],
+    ["p", "<arbiter-pubkey>", "", "escrow"],
+    ["purpose", "auction_bid"]
+  ],
+  "content": "{\"purpose\":\"auction_bid\",\"proof\":{\"paymentProof\":{\"method\":\"evm\",\"params\":{\"txHash\":\"0x...\"}}}}"
+}
+```
+
+### Cashu Payment Example
+
+```jsonc
+{
+  "kind": 32123,
+  "pubkey": "<bidder-pubkey>",
+  "created_at": 1766202990,
+  "tags": [
+    ["a", "30421:<seller-pubkey>:auction-123", "", "auction"],
+    ["a", "30402:<seller-pubkey>:listing-456", "", "listing"],
+    ["d", "<bid-id>"],
+    ["trade", "<temporary-trade-id>"],
+    ["e", "<bid-event-id>", "", "auction-bid"],
+    ["purpose", "auction_bid"]
+  ],
+  "content": "{\"purpose\":\"auction_bid\",\"proof\":{\"paymentProof\":{\"method\":\"cashu\",\"params\":{\"commitment\":\"<hash>\",\"mint\":\"https://mint.example\"}}}}"
+}
+```
+
+Cashu bearer tokens or proofs MUST NOT be published in plaintext on public
+relays unless the auction profile explicitly accepts public pre-signatures for
+v1 interoperability. Bearer tokens MUST be delivered through the arbiter's
+private method-specific transport.
+
+## Payment Acknowledgment and Rejection
+
+The auction arbiter accepts or rejects a bid by acknowledging or rejecting the
+linked payment event.
+
+An acknowledgment MUST be authored by the auction arbiter.
+
+### Accepted Bid
+
+```jsonc
+{
+  "kind": 32124,
+  "pubkey": "<arbiter-pubkey>",
+  "created_at": 1766203010,
+  "tags": [
+    ["a", "30421:<seller-pubkey>:auction-123", "", "auction"],
+    ["a", "30402:<seller-pubkey>:listing-456", "", "listing"],
+    ["e", "<payment-event-id>", "", "payment"],
+    ["e", "<bid-event-id>", "", "auction-bid"]
+  ],
+  "content": "{\"status\":\"accepted\"}"
+}
+```
+
+Only accepted bids participate in:
+
+- current high bid calculation
+- anti-sniping extension or bid-floor state
+- reserve calculation
+- final winner selection
+
+### Rejected Bid
+
+```jsonc
+{
+  "kind": 32127,
+  "pubkey": "<arbiter-pubkey>",
+  "created_at": 1766203010,
+  "tags": [
+    ["a", "30421:<seller-pubkey>:auction-123", "", "auction"],
+    ["e", "<payment-event-id>", "", "payment"],
+    ["e", "<bid-event-id>", "", "auction-bid"],
+    ["reason", "below_min_bid"]
+  ],
+  "content": "{\"status\":\"rejected\",\"message\":\"below minimum bid\"}"
+}
+```
+
+Rejected bids do not participate in auction state.
+
+An accepted bid that later loses is not rejected. It remains a valid bid and is
+settled or refunded after the auction closes.
+
+## Auction Complete Event
+
+The auction complete event is a regular event of kind `1024`.
+
+It declares the final auction result. It MUST be authored by the auction arbiter.
+It is not the buyer's order. If there is a winner, the arbiter also promotes the
+winning bid payment into the normal marketplace order/payment lifecycle.
+
+### Example
+
+```jsonc
+{
+  "kind": 1024,
+  "pubkey": "<arbiter-pubkey>",
+  "created_at": 1766289010,
+  "tags": [
+    ["a", "30421:<seller-pubkey>:auction-123", "", "auction"],
+    ["a", "30402:<seller-pubkey>:listing-456", "", "listing"],
+
+    ["e", "<winning-bid-event-id>", "", "winning-bid"],
+    ["e", "<winning-payment-event-id>", "", "winning-payment"],
+    ["e", "<promotion-settlement-event-id>", "", "auction-promote"],
+
+    ["status", "closed"],
+    ["winner", "<temporary-winner-trade-pubkey>"],
+    ["final_amount", "22500", "USD", "2"],
+    ["currency", "USD"]
+  ],
+  "content": "{\"type\":\"auction_complete\",\"status\":\"closed\"}"
+}
+```
+
+If the reserve is not met:
+
+```json
+["status", "reserve_not_met"]
+```
+
+If the auction is cancelled before any accepted bid:
+
+```json
+["status", "cancelled"]
+```
+
+Cancellation after the first accepted bid SHOULD be forbidden unless the auction
+event explicitly defines a cancellation policy.
+
+## Settlement and Refunds
+
+When settling an auction, the arbiter validates all bid/payment pairs for the
+auction. Invalid bids and non-winning valid bids MUST be refunded or released
+with the existing marketplace payment settlement event `kind:32125` using
+`action=auction_refund` and a 100% refund where the method supports explicit
+refund percentages.
+
+The winning payment MUST NOT be paid directly to the seller merely because the
+auction ended. Instead it is promoted or recycled into a normal marketplace
+order escrow payment using `action=auction_promote`.
+
+Settlement events SHOULD reference:
+
+- the auction event
+- the bid event
+- the payment event
+- the auction complete event
+
+Example tags:
+
+```json
+[
+  ["a", "30421:<seller-pubkey>:auction-123", "", "auction"],
+  ["e", "<bid-event-id>", "", "auction-bid"],
+  ["e", "<payment-event-id>", "", "payment"],
+  ["e", "<auction-complete-event-id>", "", "auction-complete"]
+]
+```
+
+### Winner Promotion into an Order
+
+For the selected winner, the arbiter MUST:
+
+1. Call the method-specific refund operation for each non-winning bid payment
+   and the method-specific promotion/recycle operation for the winning payment.
+2. Publish a `kind:1024` auction complete event.
+3. Publish `kind:32125` payment settlement events for each bid payment,
+   including `action=auction_refund` for losers and `action=auction_promote`
+   with the evolved payment proof for the winner.
+4. Publish a normal `kind:32122` marketplace order authored by the arbiter,
+   with `recipient` set to the winner's temporary buyer trade pubkey.
+5. Publish a new `kind:32123` marketplace payment event for that order, carrying
+   the promoted payment proof.
+6. Publish a `kind:32124` payment acknowledgment for the promoted order payment.
+
+The promoted order SHOULD copy participant proofs from the winning bid. The
+promoted order payment SHOULD reference the promoted order, the
+`auction_promote` settlement, and the auction complete event.
+
+## Cashu Arbiter-Canonical Profile
+
+In a Cashu-backed auction, the arbiter is also the oracle for:
+
+- whether the auction is active
+- whether the bid meets the current auction rules
+- whether the Cashu collateral is valid
+- whether the bid should be accepted
+- which bid wins
+
+The arbiter publishes `kind:32124` for accepted bids and `kind:32127` for
+rejected bids.
+
+Cashu tokens or proofs MUST NOT be included in public bid events. They are sent
+to the arbiter through a private transport. Public payment events carry only
+commitments, public pre-signature metadata where explicitly supported, and
+method-specific metadata.
+
+For auction bids, the Cashu payment profile SHOULD support a bidder refund path
+and a pre-authorized promotion path. If the bid wins, the arbiter uses the
+bidder's public v1 authorization to move the locked bid funds into a normal
+order escrow condition. If the bid loses or is invalid, the arbiter publishes an
+`auction_refund` settlement proof.
+
+## EVM Arbiter-Canonical Profile
+
+In a mixed-method auction, an EVM contract SHOULD be treated as a lockbox, not
+as the global auction brain.
+
+The EVM deposit transaction proves that a bidder locked funds for:
+
+- this auction
+- this bid
+- this arbiter
+- a bidder refund timeout
+- optional recycle parameters authorizing promotion into normal order escrow
+
+The auction arbiter still decides whether the EVM-backed bid is accepted into
+the global auction state. This lets EVM bids and Cashu bids compete in the same
+currency under one arbiter.
+
+The EVM contract SHOULD expose enough information in logs or calldata for the
+arbiter and clients to verify:
+
+- auction identifier
+- bid identifier or payment identifier
+- bidder
+- selected arbiter
+- amount
+- currency or asset
+- refund conditions
+- recycle authorization and timeout
+
+The arbiter publishes `kind:32124` when the deposit is valid and high enough,
+or `kind:32127` when it is invalid or below the current minimum bid.
+
+If the bid wins, the arbiter calls the contract's recycle/promote method using
+the bidder's pre-authorized recycle arguments. The resulting proof is published
+in the `auction_promote` settlement event and then in the promoted order payment
+event.
+
+## EVM Contract-Canonical Profile
+
+Some auctions may choose to make a single EVM contract the canonical auction
+state machine. In this profile:
+
+- all bids MUST be placed through the same contract
+- mixed Cashu/EVM bids are not valid unless mirrored into the contract
+- the contract enforces bid validity, timing, and winner selection
+
+The Nostr auction complete event MUST include proof that the contract picked the
+winner.
+
+Example complete proof tags:
+
+```json
+[
+  ["settlement_profile", "evm_contract_canonical_v1"],
+  ["chain", "eip155:11155111"],
+  ["contract", "0x..."],
+  ["contract_auction_id", "0x..."],
+  ["tx", "0xcloseAuctionTxHash"],
+  ["log", "WinnerPicked", "3"]
+]
+```
+
+The auction complete event content SHOULD include structured proof data:
+
+```json
+{
+  "type": "auction_complete",
+  "proof": {
+    "method": "evm",
+    "event": "WinnerPicked",
+    "txHash": "0x...",
+    "logIndex": 3,
+    "auctionId": "0x..."
+  }
+}
+```
+
+This profile is simpler for EVM-only auctions, but it does not solve mixed
+payment method coordination unless every non-EVM bid is also represented in the
+contract.
+
+## Winner Selection
+
+For `auction_type=english`, the winner is the highest accepted bid after the
+auction closes.
+
+Tie-break order:
+
+1. Highest amount wins.
+2. If amounts are equal, earliest accepted bid wins.
+3. If acceptance time is equal, lexicographically smallest bid event id wins.
+
+Implementations MAY instead use bid `created_at` for the second tie-breaker,
+but the auction arbiter MUST apply one deterministic rule consistently.
+
+## Notes
+
+This draft intentionally keeps payment method selection out of the auction bid
+event. The payment event links to the bid event and carries the method-specific
+proof. The auction arbiter decides whether that payment-backed bid becomes part
+of the auction's canonical state.
+
+This avoids the main failure mode for multi-method auctions: different arbiters
+accepting different bids and producing incompatible winners.
