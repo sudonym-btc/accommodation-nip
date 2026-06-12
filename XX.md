@@ -262,6 +262,17 @@ The bid event represents bidder intent. It is not an order. It is authored by
 the bidder's temporary trade key, derived using the same local seed/account
 index mechanism used for private marketplace orders.
 
+The bid's `d` tag is the marketplace trade ID for the bid. There is no separate
+bid identifier field, and bid events MUST NOT include a `trade` tag. If the bid
+wins, the same trade ID is carried into the promoted order so the buyer can
+continue to derive and recover trade-local keys deterministically.
+
+Bid events SHOULD include a `bid_chain` tag. The `bid_chain` tag gives every
+increase by the same local bidder in the same auction a stable public chain
+identifier even when each bid uses a new temporary pubkey and trade ID. Clients
+can use this tag to group bid increments without waiting to reconstruct a
+`prev_bid` chain.
+
 The linked marketplace payment event proves the bid is funded or
 collateralized. The payment event links to the bid; the bid does not need to
 predict the payment event id.
@@ -281,12 +292,12 @@ the linked payment and bid.
     ["a", "30421:<seller-pubkey>:auction-123", "", "auction"],
     ["a", "30402:<seller-pubkey>:listing-456", "", "listing"],
 
-    ["d", "<bid-id>"],
-    ["trade", "<temporary-trade-id>"],
+    ["d", "<trade-id>"],
+    ["bid_chain", "<bid-chain-id>"],
 
     ["p", "<temporary-bidder-trade-pubkey>", "", "buyer"],
     ["p", "<seller-pubkey>", "", "seller"],
-    ["p", "<arbiter-pubkey>", "", "escrow"],
+    ["p", "<arbiter-pubkey>", "", "arbiter"],
 
     ["amount", "12500", "USD", "2"],
     ["currency", "USD"],
@@ -310,15 +321,33 @@ the linked payment and bid.
 ["a", "30402:<seller-pubkey>:<listing-d-tag>", "", "listing"]
 ```
 
-#### Bid Identifier
+#### Trade Identifier
 
 ```json
-["d", "<bid-id>"]
-["trade", "<temporary-trade-id>"]
+["d", "<trade-id>"]
 ```
 
-`d` identifies the bid and SHOULD match the payment lock's settlement
-identifier. `trade` identifies the bidder's temporary marketplace trade.
+`d` identifies the bid's marketplace trade and SHOULD match the payment lock's
+settlement identifier. Bid events MUST NOT include a `trade` tag; the `d` tag is
+the trade ID for auction bids.
+
+#### Bid Chain Identifier
+
+```json
+["bid_chain", "<bid-chain-id>"]
+```
+
+`bid_chain` identifies one bidder's bid chain for one auction. When using the
+marketplace seed derivation model, clients SHOULD derive:
+
+```text
+bid-chain-id = sha256(<marketplace-seed> + <auction-anchor>)
+```
+
+The value MUST be a lowercase 64-character hexadecimal string. It MUST be stable
+for the same bidder and auction, and SHOULD differ across auctions. A bid chain
+identifier is not a payment proof and does not make a bid accepted; it is a
+client and relay indexing hint for grouping bid increments.
 
 #### Amount
 
@@ -335,10 +364,10 @@ The currency MUST match the auction currency.
 ```json
 ["p", "<temporary-bidder-trade-pubkey>", "", "buyer"]
 ["p", "<seller-pubkey>", "", "seller"]
-["p", "<arbiter-pubkey>", "", "escrow"]
+["p", "<arbiter-pubkey>", "", "arbiter"]
 ```
 
-The bid author MUST be the buyer participant. The escrow participant MUST be
+The bid author MUST be the buyer participant. The arbiter participant MUST be
 the arbiter declared on the auction event.
 
 ### Target Order Parameters
@@ -360,8 +389,11 @@ Example:
 }
 ```
 
-Participant proof tags MAY be attached to the bid. If the bid wins, the arbiter
-SHOULD copy these participant proofs onto the promoted order event.
+Versioned `participant_proof` and `participant_proof_key` tags MAY be attached
+to the bid. Public participant proofs deliberately reveal the bidder's real
+pubkey to display a public bid profile chip; sealed proofs are readable only by
+their wrapped recipients. If the bid wins, the arbiter SHOULD copy these
+participant proofs onto the promoted order event.
 
 ## Marketplace Payment Event for Bids
 
@@ -369,13 +401,36 @@ Auction bids reuse `kind:32123` marketplace payment events.
 
 The payment event SHOULD include:
 
-- `purpose=auction_bid` in content
-- a `purpose` tag for indexing
 - an `a` tag for the auction
 - an `a` tag for the listing
+- a `d` tag and a `trade` tag, both equal to the bid's trade ID
 - an `e` tag with marker `auction-bid` referencing the bid event
 - participant `p` tags matching the bid
-- method-specific payment proof in content
+- an `amount` content field that is either a public `{ value, denomination,
+  decimals }` object or a sealed payment amount envelope
+- `payment_amount_key` tags for seller, arbiter, and self when the amount is
+  sealed
+- a public driver-specific payment proof in content, or a sealed payment proof
+  envelope plus `payment_proof_key` tags for seller, arbiter, and self
+
+The public payment proof MUST include exactly one opaque `driver` identifier
+for the driver that created the proof, plus driver-defined `params`. Payment
+proofs MUST NOT embed a payment subject, human-readable payment method, listing
+event, or product metadata. Validators select the driver directly from the
+proof:
+
+```ts
+const driver = drivers[paymentProof.driver]
+```
+
+The payment event amount is an unproven claim until driver validation. When the
+amount is sealed, a recipient resolves it with the matching `payment_amount_key`
+tag using the same disclosure-key pattern as sealed participant proofs and
+sealed payment proofs. An arbiter MUST publish `kind:32124` only when the
+driver-verified amount exactly matches the resolved payment event amount. If the
+arbiter cannot resolve a sealed amount, it MUST NOT acknowledge the payment. If
+the driver proves a different amount, the payment is invalid for acknowledgment
+even if the proof otherwise exists.
 
 ### EVM Payment Example
 
@@ -387,15 +442,14 @@ The payment event SHOULD include:
   "tags": [
     ["a", "30421:<seller-pubkey>:auction-123", "", "auction"],
     ["a", "30402:<seller-pubkey>:listing-456", "", "listing"],
-    ["d", "<bid-id>"],
-    ["trade", "<temporary-trade-id>"],
+    ["d", "<trade-id>"],
+    ["trade", "<trade-id>"],
     ["e", "<bid-event-id>", "", "auction-bid"],
     ["p", "<temporary-bidder-trade-pubkey>", "", "buyer"],
     ["p", "<seller-pubkey>", "", "seller"],
-    ["p", "<arbiter-pubkey>", "", "escrow"],
-    ["purpose", "auction_bid"]
+    ["p", "<arbiter-pubkey>", "", "arbiter"]
   ],
-  "content": "{\"purpose\":\"auction_bid\",\"proof\":{\"paymentProof\":{\"method\":\"evm\",\"params\":{\"txHash\":\"0x...\"}}}}"
+  "content": "{\"amount\":{\"value\":\"12500\",\"denomination\":\"USD\",\"decimals\":2},\"proof\":{\"paymentProof\":{\"driver\":\"<opaque-evm-driver-id>\",\"params\":{\"txHash\":\"0x...\"}}}}"
 }
 ```
 
@@ -409,19 +463,51 @@ The payment event SHOULD include:
   "tags": [
     ["a", "30421:<seller-pubkey>:auction-123", "", "auction"],
     ["a", "30402:<seller-pubkey>:listing-456", "", "listing"],
-    ["d", "<bid-id>"],
-    ["trade", "<temporary-trade-id>"],
-    ["e", "<bid-event-id>", "", "auction-bid"],
-    ["purpose", "auction_bid"]
+    ["d", "<trade-id>"],
+    ["trade", "<trade-id>"],
+    ["e", "<bid-event-id>", "", "auction-bid"]
   ],
-  "content": "{\"purpose\":\"auction_bid\",\"proof\":{\"paymentProof\":{\"method\":\"cashu\",\"params\":{\"commitment\":\"<hash>\",\"mint\":\"https://mint.example\"}}}}"
+  "content": "{\"amount\":{\"value\":\"12500\",\"denomination\":\"USD\",\"decimals\":2},\"proof\":{\"paymentProof\":{\"driver\":\"<opaque-cashu-driver-id>\",\"params\":{\"commitment\":\"<hash>\",\"mint\":\"https://mint.example\"}}}}"
 }
 ```
+
+### Sealed Amount and Payment Proof Example
+
+```jsonc
+{
+  "kind": 32123,
+  "pubkey": "<bidder-pubkey>",
+  "created_at": 1766202990,
+  "tags": [
+    ["a", "30421:<seller-pubkey>:auction-123", "", "auction"],
+    ["a", "30402:<seller-pubkey>:listing-456", "", "listing"],
+    ["d", "<trade-id>"],
+    ["trade", "<trade-id>"],
+    ["e", "<bid-event-id>", "", "auction-bid"],
+    ["p", "<temporary-bidder-trade-pubkey>", "", "buyer"],
+    ["p", "<seller-pubkey>", "", "seller"],
+    ["p", "<arbiter-pubkey>", "", "arbiter"],
+    ["payment_amount_key", "1", "<amount-id>", "<seller-pubkey>", "<temporary-bidder-trade-pubkey>", "nip44", "<encrypted-disclosure-key>"],
+    ["payment_amount_key", "1", "<amount-id>", "<arbiter-pubkey>", "<temporary-bidder-trade-pubkey>", "nip44", "<encrypted-disclosure-key>"],
+    ["payment_amount_key", "1", "<amount-id>", "<temporary-bidder-trade-pubkey>", "<temporary-bidder-trade-pubkey>", "nip44", "<encrypted-disclosure-key>"],
+    ["payment_proof_key", "1", "<proof-id>", "<seller-pubkey>", "<temporary-bidder-trade-pubkey>", "nip44", "<encrypted-disclosure-key>"],
+    ["payment_proof_key", "1", "<proof-id>", "<arbiter-pubkey>", "<temporary-bidder-trade-pubkey>", "nip44", "<encrypted-disclosure-key>"],
+    ["payment_proof_key", "1", "<proof-id>", "<temporary-bidder-trade-pubkey>", "<temporary-bidder-trade-pubkey>", "nip44", "<encrypted-disclosure-key>"]
+  ],
+  "content": "{\"amount\":{\"version\":1,\"mode\":\"sealed:v1\",\"proofId\":\"<amount-id>\",\"payload\":\"<sealed-payment-amount-payload>\"},\"proof\":{\"version\":1,\"mode\":\"sealed:v1\",\"proofId\":\"<proof-id>\",\"payload\":\"<sealed-payment-proof-payload>\"}}"
+}
+```
+
+The sealed amount payload decrypts to the same public amount object used by the
+EVM and Cashu examples. The sealed payment proof payload decrypts to the same
+public payment proof object used by those examples. The wider public can see the
+funded bid lifecycle, but only wrapped recipients can inspect the amount claim
+or driver-specific payment proof.
 
 Cashu bearer tokens or proofs MUST NOT be published in plaintext on public
 relays unless the auction profile explicitly accepts public pre-signatures for
 v1 interoperability. Bearer tokens MUST be delivered through the arbiter's
-private method-specific transport.
+private driver-specific transport.
 
 ## Payment Acknowledgment and Rejection
 
@@ -429,6 +515,9 @@ The auction arbiter accepts or rejects a bid by acknowledging or rejecting the
 linked payment event.
 
 An acknowledgment MUST be authored by the auction arbiter.
+An acknowledgment MUST NOT be published until the arbiter has validated the
+payment proof with the indicated driver and confirmed that the driver-verified
+amount equals the resolved payment event amount.
 
 ### Accepted Bid
 
@@ -557,14 +646,15 @@ Example tags:
 
 For the selected winner, the arbiter MUST:
 
-1. Call the method-specific refund operation for each non-winning bid payment
-   and the method-specific promotion/recycle operation for the winning payment.
+1. Call the driver-specific refund operation for each non-winning bid payment
+   and the driver-specific promotion/recycle operation for the winning payment.
 2. Publish a `kind:1024` auction complete event.
 3. Publish `kind:32125` payment settlement events for each bid payment,
    including `action=auction_refund` for losers and `action=auction_promote`
    with the evolved payment proof for the winner.
 4. Publish a normal `kind:32122` marketplace order authored by the arbiter,
-   with `recipient` set to the winner's temporary buyer trade pubkey.
+   with `recipient` set to the winner's temporary buyer trade pubkey and
+   `trade` set to the winning bid's trade ID.
 5. Publish a new `kind:32123` marketplace payment event for that order, carrying
    the promoted payment proof.
 6. Publish a `kind:32124` payment acknowledgment for the promoted order payment.
@@ -589,7 +679,7 @@ rejected bids.
 Cashu tokens or proofs MUST NOT be included in public bid events. They are sent
 to the arbiter through a private transport. Public payment events carry only
 commitments, public pre-signature metadata where explicitly supported, and
-method-specific metadata.
+driver-specific metadata.
 
 For auction bids, the Cashu payment profile SHOULD support a bidder refund path
 and a pre-authorized promotion path. If the bid wins, the arbiter uses the
@@ -695,7 +785,7 @@ but the auction arbiter MUST apply one deterministic rule consistently.
 ## Notes
 
 This draft intentionally keeps payment method selection out of the auction bid
-event. The payment event links to the bid event and carries the method-specific
+event. The payment event links to the bid event and carries the driver-specific
 proof. The auction arbiter decides whether that payment-backed bid becomes part
 of the auction's canonical state.
 
