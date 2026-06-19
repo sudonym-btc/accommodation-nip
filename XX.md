@@ -48,8 +48,8 @@ This NIP also reuses the marketplace payment lifecycle:
 
 Each auction MUST declare exactly one auction arbiter. Only this arbiter can
 accept bids, reject bids, compute the effective close, refund losing bids,
-promote the winning payment into order escrow, and publish the final auction
-complete event.
+promote the winning bid-chain payments into order escrow, and publish the final
+auction complete event.
 
 This is required because auctions have global state:
 
@@ -262,10 +262,13 @@ The bid event represents bidder intent. It is not an order. It is authored by
 the bidder's temporary trade key, derived using the same local seed/account
 index mechanism used for private marketplace orders.
 
-The bid's `d` tag is the marketplace trade ID for the bid. There is no separate
-bid identifier field, and bid events MUST NOT include a `trade` tag. If the bid
-wins, the same trade ID is carried into the promoted order so the buyer can
-continue to derive and recover trade-local keys deterministically.
+The bid's `d` tag is the marketplace trade ID for that individual bid payment.
+There is no separate bid identifier field, and bid events MUST NOT include a
+`trade` tag. If a bid chain wins, the promoted order uses the `bid_chain` id as
+its trade ID when present. This lets multiple bid increments, each with its own
+payment trade ID and recovery material, roll up into one promoted order group.
+If no `bid_chain` tag exists, the winning bid's trade ID is used as the
+promoted order trade ID.
 
 Bid events SHOULD include a `bid_chain` tag. The `bid_chain` tag gives every
 increase by the same local bidder in the same auction a stable public chain
@@ -414,10 +417,13 @@ The payment event SHOULD include:
   envelope plus `payment_proof_key` tags for seller, arbiter, and self
 
 The public payment proof MUST include exactly one opaque `driver` identifier
-for the driver that created the proof, plus driver-defined `params`. Payment
-proofs MUST NOT embed a payment subject, human-readable payment method, listing
-event, or product metadata. Validators select the driver directly from the
-proof:
+for the driver that created the proof, plus public `terms` or sealed
+`sealedTerms`, plus driver-defined `params`. `terms` is the
+application-independent statement of the locked funds, controls, and possible
+settlement paths. `params` is the method-specific evidence the driver needs to
+verify that the lock really conforms to those terms. Payment proofs MUST NOT
+embed a payment subject, human-readable payment method, listing event, or
+product metadata. Validators select the driver directly from the proof:
 
 ```ts
 const driver = drivers[paymentProof.driver]
@@ -449,7 +455,7 @@ even if the proof otherwise exists.
     ["p", "<seller-pubkey>", "", "seller"],
     ["p", "<arbiter-pubkey>", "", "arbiter"]
   ],
-  "content": "{\"amount\":{\"value\":\"12500\",\"denomination\":\"USD\",\"decimals\":2},\"proof\":{\"paymentProof\":{\"driver\":\"<opaque-evm-driver-id>\",\"params\":{\"txHash\":\"0x...\"}}}}"
+  "content": "{\"amount\":{\"value\":\"12500\",\"denomination\":\"USD\",\"decimals\":2},\"proof\":{\"paymentProof\":{\"driver\":\"<opaque-evm-driver-id>\",\"terms\":{\"version\":1,\"asset\":{\"value\":\"12500\",\"denomination\":\"USD\",\"decimals\":2},\"parties\":[{\"role\":\"buyer\",\"id\":\"<buyer-payment-identity>\"},{\"role\":\"seller\",\"id\":\"<seller-payment-identity>\"},{\"role\":\"arbiter\",\"id\":\"<arbiter-payment-identity>\"}],\"lock\":{\"id\":\"<bid-lock-id>\",\"policyId\":\"<opaque-evm-driver-id>\",\"kind\":\"contract\",\"amount\":{\"value\":\"12500\",\"denomination\":\"USD\",\"decimals\":2},\"controls\":[{\"role\":\"buyer\",\"id\":\"<buyer-payment-identity>\"},{\"role\":\"seller\",\"id\":\"<seller-payment-identity>\"},{\"role\":\"arbiter\",\"id\":\"<arbiter-payment-identity>\"}],\"conditions\":{\"arbitration\":{\"type\":\"continuous\",\"denominator\":\"1000000\"}},\"paths\":[]}},\"params\":{\"txHash\":\"0x...\"}}}}"
 }
 ```
 
@@ -467,7 +473,7 @@ even if the proof otherwise exists.
     ["trade", "<trade-id>"],
     ["e", "<bid-event-id>", "", "auction-bid"]
   ],
-  "content": "{\"amount\":{\"value\":\"12500\",\"denomination\":\"USD\",\"decimals\":2},\"proof\":{\"paymentProof\":{\"driver\":\"<opaque-cashu-driver-id>\",\"params\":{\"commitment\":\"<hash>\",\"mint\":\"https://mint.example\"}}}}"
+  "content": "{\"amount\":{\"value\":\"12500\",\"denomination\":\"USD\",\"decimals\":2},\"proof\":{\"paymentProof\":{\"driver\":\"<opaque-cashu-driver-id>\",\"terms\":{\"version\":1,\"asset\":{\"value\":\"12500\",\"denomination\":\"USD\",\"decimals\":2},\"parties\":[{\"role\":\"buyer\",\"id\":\"<buyer-cashu-pubkey>\"},{\"role\":\"seller\",\"id\":\"<seller-cashu-pubkey>\"},{\"role\":\"arbiter\",\"id\":\"<arbiter-cashu-pubkey>\"}],\"lock\":{\"id\":\"<bid-lock-id>\",\"policyId\":\"<opaque-cashu-driver-id>\",\"kind\":\"threshold\",\"amount\":{\"value\":\"12500\",\"denomination\":\"USD\",\"decimals\":2},\"controls\":[{\"role\":\"buyer\",\"id\":\"<buyer-cashu-pubkey>\"},{\"role\":\"seller\",\"id\":\"<seller-cashu-pubkey>\"},{\"role\":\"arbiter\",\"id\":\"<arbiter-cashu-pubkey>\"}],\"paths\":[]}},\"params\":{\"commitment\":\"<hash>\",\"mint\":\"https://mint.example\"}}}}"
 }
 ```
 
@@ -503,6 +509,24 @@ EVM and Cashu examples. The sealed payment proof payload decrypts to the same
 public payment proof object used by those examples. The wider public can see the
 funded bid lifecycle, but only wrapped recipients can inspect the amount claim
 or driver-specific payment proof.
+
+Implementations MAY also seal only `paymentProof.terms` by replacing `terms`
+with:
+
+```json
+{
+  "sealedTerms": {
+    "version": 1,
+    "mode": "sealed:v1",
+    "proofId": "<sha256-of-canonical-clear-terms>",
+    "payload": "<sealed-payment-terms-payload>"
+  }
+}
+```
+
+This hides the lock amount and settlement paths while keeping the driver and
+params visible. Recipients decrypt sealed terms with `payment_proof_key` tags
+using the sealed terms `proofId` as the key id.
 
 Cashu bearer tokens or proofs MUST NOT be published in plaintext on public
 relays unless the auction profile explicitly accepts public pre-signatures for
@@ -615,14 +639,16 @@ event explicitly defines a cancellation policy.
 ## Settlement and Refunds
 
 When settling an auction, the arbiter validates all bid/payment pairs for the
-auction. Invalid bids and non-winning valid bids MUST be refunded or released
+auction. Accepted bid chains are ordered by total accepted chain value, not only
+by the head bid event amount. Invalid bids and non-winning valid bids MUST be refunded or released
 with the existing marketplace payment settlement event `kind:32125` using
 `action=auction_refund` and a 100% refund where the method supports explicit
 refund percentages.
 
-The winning payment MUST NOT be paid directly to the seller merely because the
-auction ended. Instead it is promoted or recycled into a normal marketplace
-order escrow payment using `action=auction_promote`.
+Winning bid-chain payments MUST NOT be paid directly to the seller merely
+because the auction ended. Instead every accepted payment in the winning chain
+is promoted or recycled into normal marketplace order escrow using
+`action=auction_promote`.
 
 Settlement events SHOULD reference:
 
@@ -644,24 +670,30 @@ Example tags:
 
 ### Winner Promotion into an Order
 
-For the selected winner, the arbiter MUST:
+For the selected winning chain, the arbiter MUST:
 
 1. Call the driver-specific refund operation for each non-winning bid payment
-   and the driver-specific promotion/recycle operation for the winning payment.
+   and the driver-specific promotion/recycle operation for each winning-chain
+   payment.
 2. Publish a `kind:1024` auction complete event.
 3. Publish `kind:32125` payment settlement events for each bid payment,
-   including `action=auction_refund` for losers and `action=auction_promote`
-   with the evolved payment proof for the winner.
+   including `action=auction_refund` for losers and one `action=auction_promote`
+   event for each promoted winning-chain payment.
 4. Publish a normal `kind:32122` marketplace order authored by the arbiter,
    with `recipient` set to the winner's temporary buyer trade pubkey and
-   `trade` set to the winning bid's trade ID.
-5. Publish a new `kind:32123` marketplace payment event for that order, carrying
-   the promoted payment proof.
-6. Publish a `kind:32124` payment acknowledgment for the promoted order payment.
+   `trade` set to the winning `bid_chain` id when present, otherwise the winning
+   bid trade ID.
+5. Publish a new `kind:32123` marketplace payment event for each promoted
+   winning-chain payment, each carrying its evolved payment proof and linking to
+   the promoted order, the auction complete event, and the matching
+   `auction_promote` settlement.
+6. Publish a `kind:32124` payment acknowledgment for each promoted order
+   payment.
 
-The promoted order SHOULD copy participant proofs from the winning bid. The
-promoted order payment SHOULD reference the promoted order, the
-`auction_promote` settlement, and the auction complete event.
+The promoted order SHOULD copy participant proofs from the winning bid-chain
+head. Promoted order payments SHOULD preserve their own payment amounts, and
+the promoted order amount SHOULD equal the total accepted winning bid-chain
+value.
 
 ## Cashu Arbiter-Canonical Profile
 
@@ -719,10 +751,11 @@ arbiter and clients to verify:
 The arbiter publishes `kind:32124` when the deposit is valid and high enough,
 or `kind:32127` when it is invalid or below the current minimum bid.
 
-If the bid wins, the arbiter calls the contract's recycle/promote method using
-the bidder's pre-authorized recycle arguments. The resulting proof is published
-in the `auction_promote` settlement event and then in the promoted order payment
-event.
+If a bid-chain wins, the arbiter calls the contract's recycle/promote method
+for every accepted payment in the winning chain using each payment's
+pre-authorized recycle arguments. The resulting proofs are published in the
+matching `auction_promote` settlement events and then in the promoted order
+payment events.
 
 ## EVM Contract-Canonical Profile
 
@@ -770,12 +803,13 @@ contract.
 
 ## Winner Selection
 
-For `auction_type=english`, the winner is the highest accepted bid after the
-auction closes.
+For `auction_type=english`, the winner is the highest accepted bid chain after
+the auction closes. The chain value is the sum of accepted payment-backed bid
+increments in the chain.
 
 Tie-break order:
 
-1. Highest amount wins.
+1. Highest accepted bid-chain total wins.
 2. If amounts are equal, earliest accepted bid wins.
 3. If acceptance time is equal, lexicographically smallest bid event id wins.
 
